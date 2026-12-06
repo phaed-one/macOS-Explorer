@@ -4,16 +4,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
   <channel>
     <title>Explorer Updates</title>
     <item>
-      <title>Explorer 0.3.1</title>
-      <pubDate>Mon, 23 Nov 2026 04:10:28 +0000</pubDate>
-      <link>https://github.com/phaed-one/macOS-Explorer/releases/tag/v0.3.1</link>
-      <sparkle:version>95</sparkle:version>
-      <sparkle:shortVersionString>0.3.1</sparkle:shortVersionString>
+      <title>Explorer 0.3.2</title>
+      <pubDate>Sun, 06 Dec 2026 03:00:06 +0000</pubDate>
+      <link>https://github.com/phaed-one/macOS-Explorer/releases/tag/v0.3.2</link>
+      <sparkle:version>96</sparkle:version>
+      <sparkle:shortVersionString>0.3.2</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <enclosure url="https://phaed-one.github.io/macOS-Explorer/archives/Explorer-0.3.1-build95.zip" length="1981068" type="application/octet-stream" sparkle:edSignature="owYTeT0zMQvZIvMQqmGk/PqUKF4HhzpsxyCPqB7dC7ofNcD6MOeet/0JDIl/4gtq/Acnp61J/RCd+csni+enBw==" sparkle:os="macos"></enclosure>
+      <enclosure url="https://phaed-one.github.io/macOS-Explorer/archives/Explorer-0.3.2-build96.zip" length="2016782" type="application/octet-stream" sparkle:edSignature="Ox7RnqYx0phlD+N7apw6R508BSEA9/ljcVyXe5Xfn19qWYyljGIR2eqCvfJ6zrrCnr3ciQQWUQtwvO93gkSLAw==" sparkle:os="macos"></enclosure>
     </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: 8FU+BSsRM6nOF2lfRuflcaOU/uct5B68IbpQnxk+pVwObp2Iq9yXKiyuH0QXU8nDvEm72VAVO7jr3abqefXIAw==
+edSignature: kTbB6rQHKiZ6nzb+ulDGoHUMPZ5fhC5nXdLBeT4CF2iCRIrdDmG95GuE/cmImzvx9lrn/tGKqZwff3pCfAohAQ==
 length: 1124
 -->
