@@ -34,7 +34,7 @@ Each release ZIP is scanned with VirusTotal. The badge shows detections across
 the engines that completed the latest release scan; click it for the full report.
 
 <!-- VIRUSTOTAL_BADGE_START -->
-[![VirusTotal release scan: 0 detections / 66 engines](https://img.shields.io/badge/VirusTotal-0%20%2F%2066-brightgreen)](https://www.virustotal.com/gui/file/82c98c2728dec5ab4f6b415c35dafe90c18a15c62042164dad2d4b03aa5c1068)
+[![VirusTotal release scan: 0 detections / 65 engines](https://img.shields.io/badge/VirusTotal-0%20%2F%2065-brightgreen)](https://www.virustotal.com/gui/file/ee7084a3950686972cbec365699693622c6f9c3fb4ff988f40fb5cc96ffd62dc)
 <!-- VIRUSTOTAL_BADGE_END -->
 
 ## Build from source
