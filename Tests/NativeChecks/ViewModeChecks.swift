@@ -70,6 +70,29 @@ func checkFolderViewModePersistence() throws {
     try require(cols[1][0].minX - (cols[0][0].minX + cols[0].map(\.width).max()!) == 30, "Changing List spacing must change the column gap")
     try require(list[1].minY - list[0].minY == rowPitch, "List spacing changes columns only, not rows")
     try require(collection.frame.width > icons(collection).width, "List must extend sideways past the window and scroll horizontally")
+    let listScroll = collection.enclosingScrollView as! BrowserScrollView
+    for style in [NSScroller.Style.legacy, .overlay] {
+        listScroll.scrollerStyle = style
+        browser.window!.contentView!.layoutSubtreeIfNeeded()
+        collection.layoutSubtreeIfNeeded()
+        listScroll.tile()
+        try require(listScroll.hasHorizontalScroller && !listScroll.hasVerticalScroller,
+                    "List must keep a horizontal scroller and no vertical scroller in \(style == .legacy ? "legacy" : "overlay") mode")
+        try require(listScroll.horizontalScroller is HalfThicknessScroller,
+                    "List must use the thin HalfThicknessScroller horizontally")
+        try require(listScroll.horizontalScroller?.isHidden == false && (listScroll.horizontalScroller?.knobProportion ?? 1) < 1,
+                    "Overflowing List columns must show the horizontal scrollbar with a proportional thumb")
+    }
+    // Resizing the window in List view must not lose the horizontal scrollbar.
+    browser.window!.setContentSize(NSSize(width: 980, height: 520))
+    browser.window!.contentView!.layoutSubtreeIfNeeded()
+    collection.layoutSubtreeIfNeeded()
+    listScroll.tile()
+    try require(listScroll.hasHorizontalScroller && listScroll.horizontalScroller is HalfThicknessScroller && listScroll.horizontalScroller?.isHidden == false,
+                "Resizing List view must preserve the thin horizontal scrollbar")
+    browser.window!.setContentSize(NSSize(width: 1100, height: 560))
+    browser.window!.contentView!.layoutSubtreeIfNeeded()
+    collection.layoutSubtreeIfNeeded()
     let rows = cols[0].count
     collection.selectionIndexPaths = [IndexPath(item: 0, section: 0)]
     collection.moveDown(nil)
@@ -79,6 +102,23 @@ func checkFolderViewModePersistence() throws {
     collection.selectionIndexPaths = [IndexPath(item: 2, section: 0)]
     spacing.setAccessibilityValue(12)
     try require(collection.selectionIndexPaths == [IndexPath(item: 2, section: 0)], "Changing List spacing must keep the selection")
+    try require(listScroll.hasHorizontalScroller && listScroll.horizontalScroller is HalfThicknessScroller && listScroll.horizontalScroller?.isHidden == false,
+                "Changing List spacing must preserve the thin horizontal scrollbar")
+    // A small folder whose List columns fit within the viewport must autohide the horizontal scrollbar.
+    let smallFolder = FileManager.default.temporaryDirectory.appendingPathComponent("Explorer-SmallList-\(UUID())")
+    try FileManager.default.createDirectory(at: smallFolder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: smallFolder) }
+    try Data().write(to: smallFolder.appendingPathComponent("one.txt"))
+    try Data().write(to: smallFolder.appendingPathComponent("two.txt"))
+    var smallView = FolderViewPreferences(); smallView.mode = .list
+    store.save(smallView, for: smallFolder)
+    browser.navigate(smallFolder)
+    try waitUntil { browser.window?.representedURL == smallFolder }
+    browser.window!.contentView!.layoutSubtreeIfNeeded(); collection.layoutSubtreeIfNeeded(); listScroll.tile()
+    try require(listScroll.hasHorizontalScroller && listScroll.horizontalScroller?.isHidden == true,
+                "List must autohide its horizontal scrollbar when columns fit on the page")
+    browser.navigate(folder)
+    try waitUntil { browser.window?.representedURL == folder }
     toggle.selectedSegment = 0; toggle.sendAction(toggle.action, to: toggle.target)
     try require(spacing.doubleValue == 6, "Switching back to Icons must restore icon spacing, not List spacing")
     let stored = store.view(for: folder)

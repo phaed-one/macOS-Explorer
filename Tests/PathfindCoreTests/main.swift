@@ -271,6 +271,71 @@ func checkDuplicate() throws {
     }
 }
 
+func checkCopyProgress() throws {
+    try expect(FileSystem.copyProgressText(copied: 0, total: 0) == "Copying…", "Zero-byte copy shows plain Copying…")
+    try expect(FileSystem.copyProgressText(copied: 128, total: 512) == "Copying 128 B / 512 B", "Byte scale formatting")
+    try expect(FileSystem.copyProgressText(copied: 3_000, total: 300_000) == "Copying 3 KB / 300 KB", "KB scale formatting")
+    try expect(FileSystem.copyProgressText(copied: 3_500, total: 300_000) == "Copying 3.5 KB / 300 KB", "Fractional KB scale formatting")
+    try expect(FileSystem.copyProgressText(copied: 3_000_000, total: 300_000_000) == "Copying 3 MB / 300 MB", "MB scale formatting")
+    try expect(FileSystem.copyProgressText(copied: 500_000, total: 300_000_000) == "Copying 0.5 MB / 300 MB", "Sub-unit MB scale formatting")
+    try expect(FileSystem.copyProgressText(copied: 1_200_000_000, total: 2_500_000_000) == "Copying 1.2 GB / 2.5 GB", "GB scale formatting")
+    try expect(FileSystem.copyProgressText(copied: 300_000_000_000, total: 1_500_000_000_000) == "Copying 0.3 TB / 1.5 TB", "TB scale formatting")
+    try expect(FileSystem.copyProgressText(copied: 500_000, total: 300_000) == "Copying 300 KB / 300 KB", "Progress clamps copied to total")
+    try expect(FileSystem.copyProgressText(copied: -50, total: 300_000) == "Copying 0 KB / 300 KB", "Progress clamps negative copied to 0")
+
+    try fixture { root in
+        let external = root.appendingPathComponent("external.bin")
+        try Data(repeating: 0xEE, count: 123_456).write(to: external)
+        let folder = root.appendingPathComponent("bundle")
+        let nested = folder.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let big = folder.appendingPathComponent("big.bin")
+        let hidden = nested.appendingPathComponent(".secret.bin")
+        try Data(repeating: 0x11, count: 4 * 1024 * 1024).write(to: big)
+        try Data(repeating: 0x22, count: 2 * 1024 * 1024).write(to: hidden)
+        try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("link.bin"), withDestinationURL: external)
+
+        let expectedFolderBytes = Int64(6 * 1024 * 1024)
+        try expect(FileSystem.totalBytes(of: folder) == expectedFolderBytes, "totalBytes counts regular + hidden files and ignores symlinks")
+        try expect(FileSystem.totalBytes(of: folder.appendingPathComponent("link.bin")) == 0, "Symlink itself counts as 0 bytes")
+
+        // Streaming single-file copy (allowClone: false) reports monotonic intermediate progress.
+        var fileProgress: [Int64] = []
+        let bigCopy = root.appendingPathComponent("big-copy.bin")
+        try FileSystem.copyItem(at: big, to: bigCopy, allowClone: false) { fileProgress.append($0) }
+        try expect(fileProgress.count >= 2 && fileProgress == fileProgress.sorted() && fileProgress.last == Int64(4 * 1024 * 1024),
+                   "Streaming file copy must emit monotonic byte progress ending at file size: \(fileProgress)")
+        try expect(try Data(contentsOf: bigCopy) == Data(contentsOf: big), "Copied file bytes must match")
+
+        // Existing file destination must throw fileWriteFileExists.
+        do {
+            try FileSystem.copyItem(at: big, to: bigCopy)
+            throw CheckFailure(message: "copyItem must reject an existing file")
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {}
+
+        // Streaming recursive directory copy reports monotonic progress and preserves hidden files + symlinks.
+        var dirProgress: [Int64] = []
+        let folderCopy = root.appendingPathComponent("bundle-copy")
+        try FileSystem.copyItem(at: folder, to: folderCopy, allowClone: false) { dirProgress.append($0) }
+        try expect(dirProgress.count >= 2 && dirProgress == dirProgress.sorted() && dirProgress.last == expectedFolderBytes,
+                   "Recursive directory copy must emit monotonic byte progress ending at total bytes: \(dirProgress)")
+        try expect(try Data(contentsOf: folderCopy.appendingPathComponent("nested/.secret.bin")) == Data(contentsOf: hidden), "Hidden nested file must be copied")
+        try expect(try FileManager.default.destinationOfSymbolicLink(atPath: folderCopy.appendingPathComponent("link.bin").path) == external.path, "Symlink must stay a symlink")
+
+        // Existing directory destination must throw fileWriteFileExists (not merge).
+        do {
+            try FileSystem.copyItem(at: folder, to: folderCopy)
+            throw CheckFailure(message: "copyItem must reject an existing directory")
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {}
+
+        // Cloned single-file copy (allowClone: true) succeeds and reports final bytes.
+        var cloneProgress: [Int64] = []
+        let cloned = root.appendingPathComponent("big-clone.bin")
+        try FileSystem.copyItem(at: big, to: cloned, allowClone: true) { cloneProgress.append($0) }
+        try expect(cloneProgress.last == Int64(4 * 1024 * 1024) && FileSystem.itemExists(cloned), "Cloned file copy must report final size")
+    }
+}
+
 let checks: [(String, () throws -> Void)] = [
     ("Listing, hidden files, natural sorting, folders first", checkListing),
     ("Directory symlinks", checkSymlinks), ("Path resolution", checkPaths),
@@ -287,7 +352,8 @@ let checks: [(String, () throws -> Void)] = [
     ("Optional folder grouping", checkOptionalFolderGrouping),
     ("Dot names sort first", checkDotNamesSortFirst),
     ("Tab sessions and independent history", checkTabSessions),
-    ("Independent tree branch expansion", checkTreeBranchMemory)
+    ("Independent tree branch expansion", checkTreeBranchMemory),
+    ("Copy progress formatting, byte totals, and copyItem progress", checkCopyProgress)
 ]
 var failures = 0
 for (name, run) in checks {

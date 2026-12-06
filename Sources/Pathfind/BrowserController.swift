@@ -94,6 +94,8 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
     private var restoringView = true
     private var restoringLayout = true
     private let dragSource = FileDragSource()
+    private let inlineRename = InlineRenameController()
+    private var pendingObservedReload = false
     private var permissionsPanel: PermissionsController?
     private let path = HeaderTextField()
     private var pathCompletion: PathCompletionController?
@@ -159,7 +161,9 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         let transfer: ([URL], URL, Bool) -> Void = { [weak self] urls, destination, move in self?.transfer(urls, into: destination, move: move) }
         sidebar.onDrop = transfer; icons.onDrop = transfer
         icons.onOpen = { [weak self] in self?.openSelection() }
-        icons.onSelection = { [weak self] in self?.updateStatus() }
+        icons.onSelection = { [weak self] in self?.cancelPendingSlowClick(); self?.updateStatus() }
+        table.onSlowClickRename = { [weak self] row in self?.beginInlineRename(at: row) }
+        icons.collection.onSlowClickRename = { [weak self] index in self?.beginInlineRename(at: index) }
         table.onRightDrag = { [weak self] event in
             guard let self else { return }
             self.dragSource.begin(urls: self.selection.map(\.url), in: self.table, event: event)
@@ -173,11 +177,19 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         }
         NotificationCenter.default.addObserver(self, selector: #selector(otherWindowChangedFiles(_:)), name: .pathfindFilesChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(hiddenFilesChanged(_:)), name: HiddenFileStore.changed, object: nil)
-        folderWatcher.onChange = { [weak self] in self?.reloadObservedFolder() }
-        NotificationCenter.default.addObserver(self, selector: #selector(reloadObservedFolder), name: NSApplication.didBecomeActiveNotification, object: nil)
+        folderWatcher.onChange = { [weak self] in self?.reloadObservedFolder(onlyIfChanged: true) }
+        NotificationCenter.default.addObserver(self, selector: #selector(reloadObservedFolderOnActivation), name: NSApplication.didBecomeActiveNotification, object: nil)
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self, event.window == self.window else { return event }
-            if event.type == .keyDown { return self.handleKey(event) ? nil : event }
+            if event.type == .keyDown {
+                self.cancelPendingSlowClick()
+                return self.handleKey(event) ? nil : event
+            }
+            if self.inlineRename.isEditing && !self.inlineRename.contains(windowPoint: event.locationInWindow) {
+                self.table.slowClickRename.suppressedEventNumber = event.eventNumber
+                self.icons.collection.slowClickRename.suppressedEventNumber = event.eventNumber
+                self.inlineRename.commit(restoreFocus: false)
+            }
             self.releaseInputFocusForHeaderClick(event)
             return event
         }
@@ -374,7 +386,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         // The sidebar keeps its width when the window resizes, so a restored window looks the same.
         split.setHoldingPriority(.init(260), forSubviewAt: 0)
         split.setHoldingPriority(.init(250), forSubviewAt: 1)
-        status.font = .systemFont(ofSize: 11); status.textColor = .secondaryLabelColor
+        status.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular); status.textColor = .secondaryLabelColor
         for view in [tabStrip, top, split, status] { view.translatesAutoresizingMaskIntoConstraints = false; root.addSubview(view) }
         NSLayoutConstraint.activate([
             titlebarChrome.topAnchor.constraint(equalTo: root.topAnchor), titlebarChrome.leadingAnchor.constraint(equalTo: root.leadingAnchor), titlebarChrome.trailingAnchor.constraint(equalTo: root.trailingAnchor), titlebarChrome.bottomAnchor.constraint(equalTo: topChrome.topAnchor),
@@ -480,6 +492,8 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
 
     func navigate(_ destination: URL, record: Bool = true, historyOnSuccess: NavigationHistory? = nil, selecting urls: [URL] = []) {
         guard !busy else { return }
+        inlineRename.cancel(restoreFocus: false)
+        cancelPendingSlowClick()
         pathCompletion?.dismiss()
         indexedSearch.cancel()
         let url = destination.isFileURL && trashStore.isRoot(destination) ? TrashStore.location : destination
@@ -536,14 +550,26 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
             }
         }
     }
-    @objc private func reloadObservedFolder() {
+    @objc private func reloadObservedFolderOnActivation() {
+        reloadObservedFolder(onlyIfChanged: false)
+    }
+    private func reloadObservedFolder(onlyIfChanged: Bool) {
         guard !busy else { return }
+        if inlineRename.isEditing { pendingObservedReload = true; return }
         let url = current, version = request, showHidden = showHidden
         queue.async {
             let result = Result { try url == TrashStore.location ? self.trashStore.contents(showHidden: showHidden) : FileSystem.contents(of: url, showHidden: showHidden) }
             DispatchQueue.main.async {
                 guard self.request == version, self.current == url, !self.busy else { return }
+                if self.inlineRename.isEditing { self.pendingObservedReload = true; return }
                 guard case .success(let entries) = result else { return }
+                if onlyIfChanged, !self.isSearching {
+                    let nextVisible = FileSystem.sorted(entries, by: self.sortKey, ascending: self.ascending, foldersFirst: self.folderView.foldersFirst)
+                    if nextVisible == self.visible {
+                        self.sidebar.reload()
+                        return
+                    }
+                }
                 let selected = Set(self.selection.map(\.url))
                 self.entries = entries
                 SameNameDefaults.shared.adopt(entries.map(\.url))
@@ -558,6 +584,8 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         }
     }
     private func applyFilter() {
+        inlineRename.cancel(restoreFocus: false)
+        cancelPendingSlowClick()
         updateFilePanePresentation()
         if isSearching {
             let roots = current == TrashStore.location ? trashStore.directories : [current]
@@ -611,7 +639,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         FileRowView(alternate: row % 2 == 1)
     }
-    func tableViewSelectionDidChange(_ notification: Notification) { updateStatus() }
+    func tableViewSelectionDidChange(_ notification: Notification) { cancelPendingSlowClick(); updateStatus() }
     func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
         guard !restoringView else { return }
         if isSearching { renderSearchResults(); return }
@@ -680,6 +708,8 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         table.setAccessibilityLabel(isSearching ? "Search results" : "Folder contents")
     }
     private func updateFilePanePresentation() {
+        inlineRename.cancel(restoreFocus: false)
+        cancelPendingSlowClick()
         configureTableColumns()
         files.isHidden = !isSearching && folderView.mode != .details
         icons.scroll.isHidden = isSearching || folderView.mode == .details
@@ -884,7 +914,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         return [
             [("Open", #selector(openSelection), "arrow.up.forward.square")],
             [(trash, #selector(self.trash), "trash")],
-            [("Get Info", #selector(getInfo), "info.circle"), ("Rename…", #selector(rename), "pencil"),
+            [("Get Info", #selector(getInfo), "info.circle"), ("Rename", #selector(rename), "pencil"),
              (compress, #selector(self.compress), "doc.zipper"), ("Duplicate", #selector(duplicate), "plus.square.on.square"),
              ("Make Alias", #selector(makeAlias), "square.dashed"), ("Permissions…", #selector(editPermissions), "lock")],
             [("Copy", #selector(copyFiles), "doc.on.doc"), ("Cut", #selector(cutFiles), "scissors"), ("Copy Path", #selector(copyPath), "link")],
@@ -1008,7 +1038,11 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         let urls = selection.map(\.url)
         guard !urls.isEmpty else { return }
         let log = FileUndo.Log()
-        performFileOperation(undo: ("Duplicate", log)) { for url in urls { log.add(.created(try FileSystem.duplicate(url))) } }
+        performFileOperation(undo: ("Duplicate", log), initialStatus: "Copying…") { reportStatus in
+            try self.copyItemsWithProgress(sources: urls, reportStatus: reportStatus) { index, onProgress in
+                log.add(.created(try FileSystem.duplicate(urls[index], onProgress: onProgress)))
+            }
+        }
     }
     @objc private func reveal() { NSWorkspace.shared.activateFileViewerSelecting(selection.isEmpty ? [current] : selection.map(\.url)) }
     @objc private func copyFiles() {
@@ -1030,17 +1064,30 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         resolveNameConflicts(urls, into: destination) { plan in
             var remaining = plan.map(\.source)
             let log = FileUndo.Log()
-            self.performFileOperation(undo: (Self.transferName(into: destination, move: moving), log), onCompletion: { _ in
-                guard moving, NSPasteboard.general.changeCount == clipboardVersion else { return }
-                NSPasteboard.general.clearContents()
-                if !remaining.isEmpty {
-                    NSPasteboard.general.writeObjects(remaining.map { $0 as NSURL })
-                    NSPasteboard.general.setString("true", forType: FileTransfer.moveType)
+            let showCopyProgress = !moving && destination != TrashStore.location
+            self.performFileOperation(
+                undo: (Self.transferName(into: destination, move: moving), log),
+                initialStatus: showCopyProgress ? "Copying…" : "Working…",
+                onCompletion: { _ in
+                    guard moving, NSPasteboard.general.changeCount == clipboardVersion else { return }
+                    NSPasteboard.general.clearContents()
+                    if !remaining.isEmpty {
+                        NSPasteboard.general.writeObjects(remaining.map { $0 as NSURL })
+                        NSPasteboard.general.setString("true", forType: FileTransfer.moveType)
+                    }
                 }
-            }) {
-                for (source, conflict) in plan {
-                    try self.transferOne(source, into: destination, move: moving, conflict: conflict, log: log)
-                    remaining.removeFirst()
+            ) { reportStatus in
+                if showCopyProgress {
+                    try self.copyItemsWithProgress(sources: plan.map(\.source), reportStatus: reportStatus) { index, onProgress in
+                        let (source, conflict) = plan[index]
+                        try self.transferOne(source, into: destination, move: false, conflict: conflict, log: log, onProgress: onProgress)
+                        remaining.removeFirst()
+                    }
+                } else {
+                    for (source, conflict) in plan {
+                        try self.transferOne(source, into: destination, move: moving, conflict: conflict, log: log)
+                        remaining.removeFirst()
+                    }
                 }
             }
         }
@@ -1049,23 +1096,58 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         guard !busy else { return }
         resolveNameConflicts(urls, into: destination) { plan in
             let log = FileUndo.Log()
-            self.performFileOperation(undo: (Self.transferName(into: destination, move: move), log)) {
-                for (url, conflict) in plan { try self.transferOne(url, into: destination, move: move, conflict: conflict, log: log) }
+            let showCopyProgress = !move && destination != TrashStore.location
+            self.performFileOperation(
+                undo: (Self.transferName(into: destination, move: move), log),
+                initialStatus: showCopyProgress ? "Copying…" : "Working…"
+            ) { reportStatus in
+                if showCopyProgress {
+                    try self.copyItemsWithProgress(sources: plan.map(\.source), reportStatus: reportStatus) { index, onProgress in
+                        let (url, conflict) = plan[index]
+                        try self.transferOne(url, into: destination, move: false, conflict: conflict, log: log, onProgress: onProgress)
+                    }
+                } else {
+                    for (url, conflict) in plan { try self.transferOne(url, into: destination, move: move, conflict: conflict, log: log) }
+                }
             }
         }
     }
     private static func transferName(into destination: URL, move: Bool) -> String {
         destination == TrashStore.location ? "Move to Trash" : move ? "Move" : "Copy"
     }
-    private func transferOne(_ url: URL, into destination: URL, move: Bool, conflict: NameConflict, log: FileUndo.Log) throws {
+    private func copyItemsWithProgress(sources: [URL], reportStatus: @escaping (String) -> Void,
+                                       copyOne: (Int, @escaping (Int64) -> Void) throws -> Void) throws {
+        let sizes = sources.map { FileSystem.totalBytes(of: $0) }
+        let total = sizes.reduce(Int64(0), +)
+        var lastReportTime: CFAbsoluteTime = 0
+        var lastText = ""
+        func emit(_ copied: Int64, force: Bool = false) {
+            let now = CFAbsoluteTimeGetCurrent()
+            guard force || copied >= total || now - lastReportTime >= 0.05 else { return }
+            let text = FileSystem.copyProgressText(copied: copied, total: total)
+            guard force || text != lastText else { return }
+            lastReportTime = now
+            lastText = text
+            reportStatus(text)
+        }
+        emit(0, force: true)
+        var completed: Int64 = 0
+        for index in sources.indices {
+            try copyOne(index) { itemCopied in emit(completed + itemCopied) }
+            completed += sizes[index]
+            emit(completed, force: completed >= total)
+        }
+    }
+    private func transferOne(_ url: URL, into destination: URL, move: Bool, conflict: NameConflict, log: FileUndo.Log,
+                             onProgress: ((Int64) -> Void)? = nil) throws {
         if destination == TrashStore.location {
             log.add(.trashed(original: url, inTrash: try trashActions.moveToTrash(url)))
             return
         }
         // A replaced item goes to the Trash first, so undoing puts the new item back, then the old one.
-        let final = try FileSystem.transfer(url, into: destination, move: move, conflict: conflict) { replaced in
+        let final = try FileSystem.transfer(url, into: destination, move: move, conflict: conflict, trash: { replaced in
             log.add(.trashed(original: replaced, inTrash: try self.trashStore.trash(replaced)))
-        }
+        }, onProgress: onProgress)
         log.add(move ? .moved(from: url, to: final) : .created(final))
     }
     /// Asks, like Finder, what to do with each name already in the destination. Skipped items are left out
@@ -1111,6 +1193,9 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         ask(0)
     }
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? { visible[row].url as NSURL }
+    func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
+        table.slowClickRename.markDragStarted()
+    }
     func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
         let target = visible.indices.contains(row) && visible[row].isDirectory ? row : -1
         tableView.setDropRow(target, dropOperation: .on)
@@ -1156,17 +1241,72 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
             panel.present(on: window)
         } catch { show(error) }
     }
+    private func cancelPendingSlowClick() {
+        table.slowClickRename.cancel()
+        icons.collection.slowClickRename.cancel()
+    }
     @objc private func rename() {
-        guard !isTrashBrowsing else { return }
-        guard selection.count == 1, let entry = selection.first else { return }
-        prompt("Rename", value: entry.name) { name in
-            let destination = entry.url.deletingLastPathComponent().appendingPathComponent(name)
-            guard destination != entry.url else { return }
-            let log = FileUndo.Log()
-            self.performFileOperation(undo: ("Rename", log)) {
-                try FileManager.default.moveItem(at: entry.url, to: destination)
-                log.add(.moved(from: entry.url, to: destination))
-            }
+        guard !isTrashBrowsing, !busy else { return }
+        let index: Int? = (!isSearching && folderView.mode != .details)
+            ? (icons.collection.selectionIndexPaths.count == 1 ? icons.collection.selectionIndexPaths.first?.item : nil)
+            : (table.selectedRowIndexes.count == 1 ? table.selectedRowIndexes.first : nil)
+        guard let index else { return }
+        beginInlineRename(at: index)
+    }
+    private func beginInlineRename(at index: Int) {
+        guard !isTrashBrowsing, !busy, visible.indices.contains(index) else { return }
+        cancelPendingSlowClick()
+        let entry = visible[index]
+        let finishCancel: () -> Void = { [weak self] in
+            guard let self, self.pendingObservedReload else { return }
+            self.pendingObservedReload = false
+            self.reloadObservedFolder(onlyIfChanged: true)
+        }
+        if isSearching || folderView.mode == .details {
+            table.scrollRowToVisible(index)
+            table.layoutSubtreeIfNeeded()
+            let col = table.column(withIdentifier: .init("name"))
+            guard col >= 0,
+                  let cell = table.view(atColumn: col, row: index, makeIfNecessary: true) as? NSTableCellView,
+                  let label = cell.textField else { return }
+            let columnRect = table.rect(ofColumn: col)
+            inlineRename.begin(
+                entry: entry, label: label, container: table, pane: table,
+                presentation: .details(columnMaxX: columnRect.maxX),
+                onCommit: { [weak self] name in self?.commitRename(entry, to: name) },
+                onCancel: finishCancel
+            )
+        } else {
+            icons.scrollToItem(index)
+            icons.collection.layoutSubtreeIfNeeded()
+            guard let item = icons.collection.item(at: IndexPath(item: index, section: 0)),
+                  let label = item.textField else { return }
+            let presentation: InlineRenameController.Presentation = folderView.mode == .list
+                ? .list : .icons(itemWidth: item.view.frame.width)
+            inlineRename.begin(
+                entry: entry, label: label, container: icons.collection, pane: icons.collection,
+                presentation: presentation,
+                onCommit: { [weak self] name in self?.commitRename(entry, to: name) },
+                onCancel: finishCancel
+            )
+        }
+    }
+    private func commitRename(_ entry: FileEntry, to name: String) {
+        guard validateItemName(name) else {
+            if pendingObservedReload { pendingObservedReload = false; reloadObservedFolder(onlyIfChanged: true) }
+            return
+        }
+        let destination = entry.url.deletingLastPathComponent().appendingPathComponent(name)
+        guard destination != entry.url else {
+            if pendingObservedReload { pendingObservedReload = false; reloadObservedFolder(onlyIfChanged: true) }
+            return
+        }
+        pendingObservedReload = false
+        let reselect = (!isSearching && (showHidden || !name.hasPrefix("."))) ? [destination] : []
+        let log = FileUndo.Log()
+        performFileOperation(undo: ("Rename", log), selecting: reselect) {
+            try FileManager.default.moveItem(at: entry.url, to: destination)
+            log.add(.moved(from: entry.url, to: destination))
         }
     }
     @objc private func trash() {
@@ -1190,58 +1330,79 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         }
     }
     private func prompt(_ title: String, value: String, isDirectory: Bool, initialMode: UInt16, completion: @escaping (String, UInt16) -> Void) {
-        let permissions = CreatePermissionsView(initialMode: initialMode, isDirectory: isDirectory)
-        prompt(title, value: value, permissions: permissions) { name in completion(name, permissions.mode) }
-    }
-    private func prompt(_ title: String, value: String, completion: @escaping (String) -> Void) {
-        prompt(title, value: value, permissions: nil, completion: completion)
-    }
-    private func prompt(_ title: String, value: String, permissions: CreatePermissionsView?, completion: @escaping (String) -> Void) {
         guard let window, !busy else { return }
+        let permissions = CreatePermissionsView(initialMode: initialMode, isDirectory: isDirectory)
         let alert = NSAlert(); alert.messageText = title
         let input = NSTextField(string: value); input.frame = NSRect(x: 0, y: 0, width: 320, height: 24)
-        if let permissions {
-            let fields = NSStackView(views: [input, permissions])
-            fields.orientation = .vertical; fields.alignment = .leading; fields.spacing = 12
-            input.widthAnchor.constraint(equalTo: permissions.widthAnchor).isActive = true
-            fields.frame = NSRect(x: 0, y: 0, width: permissions.fittingSize.width, height: permissions.fittingSize.height + 36)
-            alert.accessoryView = fields
-        } else {
-            alert.accessoryView = input
-        }
+        let fields = NSStackView(views: [input, permissions])
+        fields.orientation = .vertical; fields.alignment = .leading; fields.spacing = 12
+        input.widthAnchor.constraint(equalTo: permissions.widthAnchor).isActive = true
+        fields.frame = NSRect(x: 0, y: 0, width: permissions.fittingSize.width, height: permissions.fittingSize.height + 36)
+        alert.accessoryView = fields
         alert.addButton(withTitle: "Save"); alert.addButton(withTitle: "Cancel")
-        if let permissions {
-            permissions.onValidityChange = { [weak alert] in alert?.buttons.first?.isEnabled = $0 }
-        }
+        permissions.onValidityChange = { [weak alert] in alert?.buttons.first?.isEnabled = $0 }
         alert.window.initialFirstResponder = input
         alert.beginGlassSheetModal(for: window) { response in
             guard response == .alertFirstButtonReturn else { return }
             guard let name = self.itemName(from: input) else { return }
-            completion(name)
+            completion(name, permissions.mode)
         }
+    }
+    private func validateItemName(_ name: String) -> Bool {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
+            show(NSError(domain: "Pathfind", code: 1, userInfo: [NSLocalizedDescriptionKey: "Enter a filename without a slash. ‘.’ and ‘..’ are reserved."]))
+            return false
+        }
+        return true
     }
     private func itemName(from input: NSTextField) -> String? {
         let name = input.stringValue
-        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
-            show(NSError(domain: "Pathfind", code: 1, userInfo: [NSLocalizedDescriptionKey: "Enter a filename without a slash. ‘.’ and ‘..’ are reserved."]))
-            return nil
-        }
-        return name
+        return validateItemName(name) ? name : nil
     }
     /// `undo` names the operation for Edit > Undo and collects its changes; whatever finished, even if
     /// a later item failed, becomes one undo step.
-    private func performFileOperation(undo: (name: String, log: FileUndo.Log)? = nil, onCompletion: ((Error?) -> Void)? = nil, _ operation: @escaping () throws -> Void) {
+    private func performFileOperation(
+        undo: (name: String, log: FileUndo.Log)? = nil,
+        initialStatus: String = "Working…",
+        selecting: [URL] = [],
+        onCompletion: ((Error?) -> Void)? = nil,
+        _ operation: @escaping () throws -> Void
+    ) {
+        performFileOperation(undo: undo, initialStatus: initialStatus, selecting: selecting, onCompletion: onCompletion) { _ in
+            try operation()
+        }
+    }
+    private func performFileOperation(
+        undo: (name: String, log: FileUndo.Log)? = nil,
+        initialStatus: String = "Working…",
+        selecting: [URL] = [],
+        onCompletion: ((Error?) -> Void)? = nil,
+        _ operation: @escaping (@escaping (String) -> Void) throws -> Void
+    ) {
         guard !busy else { return }
-        busy = true; request += 1; status.stringValue = "Working…"
+        busy = true; request += 1
+        let version = request
+        status.stringValue = initialStatus
+        let reportStatus: (String) -> Void = { [weak self] text in
+            DispatchQueue.main.async {
+                guard let self, self.busy, self.request == version else { return }
+                self.status.stringValue = text
+            }
+        }
         queue.async {
-            let result = Result { try operation() }
+            let result = Result { try operation(reportStatus) }
             DispatchQueue.main.async {
                 self.busy = false
                 if let undo { FileUndo.shared.record(undo.log.changes, name: undo.name) }
                 let error: Error?
                 switch result { case .failure(let failure): error = failure; case .success: error = nil }
                 onCompletion?(error)
-                self.refresh()
+                if error == nil && !selecting.isEmpty {
+                    self.sidebar.reload()
+                    self.navigate(self.current, selecting: selecting)
+                } else {
+                    self.refresh()
+                }
                 NotificationCenter.default.post(name: .pathfindFilesChanged, object: self)
                 if case .failure(let error) = result { self.show(error) }
             }
@@ -1399,6 +1560,8 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         activateTab()
     }
     private func activateTab() {
+        inlineRename.cancel(restoreFocus: false)
+        cancelPendingSlowClick()
         request += 1
         entries = []; visible = []; table.reloadData(); icons.reload([])
         onSessionChanged?(); tabStrip.update(tabs)

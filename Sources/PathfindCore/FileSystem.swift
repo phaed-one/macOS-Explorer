@@ -1,6 +1,7 @@
+import Darwin
 import Foundation
 
-public struct FileEntry: Sendable {
+public struct FileEntry: Sendable, Equatable {
     public let url: URL
     public let isDirectory: Bool
     public let isHidden: Bool
@@ -110,15 +111,163 @@ public enum FileSystem {
             ])
         }
     }
+    private final class CopyTracker {
+        var completedBytes: Int64 = 0
+        var currentFileCopied: Int64 = 0
+        var lastError: Int32?
+        let onProgress: ((Int64) -> Void)?
+        init(onProgress: ((Int64) -> Void)?) { self.onProgress = onProgress }
+    }
+    private static func posixError(_ code: Int32, path: String) -> Error {
+        switch code {
+        case EEXIST:
+            return CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: path])
+        case EACCES, EPERM:
+            return CocoaError(.fileWriteNoPermission, userInfo: [
+                NSFilePathErrorKey: path,
+                NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+            ])
+        case ENOENT:
+            return CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: path])
+        case ENOSPC:
+            return CocoaError(.fileWriteOutOfSpace, userInfo: [NSFilePathErrorKey: path])
+        default:
+            return NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
+                NSLocalizedDescriptionKey: String(cString: strerror(code)),
+                NSFilePathErrorKey: path
+            ])
+        }
+    }
+    /// Total regular-file bytes in `url` (recursing into directories, including hidden files,
+    /// without following symlinks).
+    public static func totalBytes(of url: URL) -> Int64 {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return 0 }
+        let kind = st.st_mode & S_IFMT
+        if kind == S_IFREG { return Int64(st.st_size) }
+        guard kind == S_IFDIR else { return 0 }
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys, options: []) else { return 0 }
+        var sum: Int64 = 0
+        for case let child as URL in enumerator {
+            guard let values = try? child.resourceValues(forKeys: Set(keys)),
+                  values.isSymbolicLink != true,
+                  values.isRegularFile == true else { continue }
+            sum += Int64(values.fileSize ?? 0)
+        }
+        return sum
+    }
+    public static func totalBytes(of urls: [URL]) -> Int64 {
+        urls.reduce(Int64(0)) { $0 + totalBytes(of: $1) }
+    }
+    /// Formats copy byte progress scaled to the total size (e.g. "Copying 3 KB / 300 KB", "Copying 3 MB / 300 MB").
+    public static func copyProgressText(copied: Int64, total: Int64) -> String {
+        guard total > 0 else { return "Copying…" }
+        let done = min(max(0, copied), total)
+        let unit: String
+        let divisor: Double
+        let fractionalThreshold: Double
+        switch total {
+        case ..<1_000:
+            unit = "B"; divisor = 1; fractionalThreshold = 0
+        case ..<1_000_000:
+            unit = "KB"; divisor = 1_000; fractionalThreshold = 10
+        case ..<1_000_000_000:
+            unit = "MB"; divisor = 1_000_000; fractionalThreshold = 100
+        case ..<1_000_000_000_000:
+            unit = "GB"; divisor = 1_000_000_000; fractionalThreshold = 100
+        default:
+            unit = "TB"; divisor = 1_000_000_000_000; fractionalThreshold = 100
+        }
+        func format(_ bytes: Int64) -> String {
+            if divisor == 1 { return "\(bytes) \(unit)" }
+            let value = Double(bytes) / divisor
+            if value == 0 || value >= fractionalThreshold { return "\(Int64(value.rounded())) \(unit)" }
+            let rounded = (value * 10).rounded() / 10
+            if rounded >= fractionalThreshold || rounded.truncatingRemainder(dividingBy: 1) == 0 {
+                return "\(Int64(rounded)) \(unit)"
+            }
+            return String(format: "%.1f %@", rounded, unit)
+        }
+        return "Copying \(format(done)) / \(format(total))"
+    }
+    /// Copies a file, symlink, or directory using Darwin `copyfile(3)` with byte progress reporting.
+    public static func copyItem(at source: URL, to destination: URL, allowClone: Bool = true, onProgress: ((Int64) -> Void)? = nil) throws {
+        // copyfile with COPYFILE_RECURSIVE merges into an existing directory and copies files into an
+        // existing directory instead of failing, so reject any existing destination up front.
+        if itemExists(destination) {
+            throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: destination.path])
+        }
+        var st = stat()
+        guard lstat(source.path, &st) == 0 else { throw posixError(errno, path: source.path) }
+        let kind = st.st_mode & S_IFMT
+        let isDirectory = kind == S_IFDIR
+        let isRegularFile = kind == S_IFREG
+        var flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
+        if isDirectory { flags |= copyfile_flags_t(COPYFILE_RECURSIVE) }
+        if allowClone { flags |= copyfile_flags_t(COPYFILE_CLONE) }
+
+        let tracker = CopyTracker(onProgress: onProgress)
+        let state = copyfile_state_alloc()!
+        defer { copyfile_state_free(state) }
+        let context = Unmanaged.passUnretained(tracker).toOpaque()
+        copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), context)
+        let callback: copyfile_callback_t = { what, stage, state, srcPath, _, ctx in
+            guard let ctx, let state else { return COPYFILE_CONTINUE }
+            let tracker = Unmanaged<CopyTracker>.fromOpaque(ctx).takeUnretainedValue()
+            if stage == COPYFILE_ERR {
+                tracker.lastError = errno
+                return COPYFILE_QUIT
+            }
+            if what == COPYFILE_RECURSE_FILE && stage == COPYFILE_START {
+                tracker.currentFileCopied = 0
+                return COPYFILE_CONTINUE
+            }
+            if what == COPYFILE_COPY_DATA && stage == COPYFILE_PROGRESS {
+                var copied: off_t = 0
+                copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &copied)
+                tracker.currentFileCopied = max(tracker.currentFileCopied, Int64(copied))
+                tracker.onProgress?(tracker.completedBytes + tracker.currentFileCopied)
+                return COPYFILE_CONTINUE
+            }
+            if what == COPYFILE_RECURSE_FILE && stage == COPYFILE_FINISH {
+                var copied: off_t = 0
+                copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &copied)
+                if copied > 0 {
+                    tracker.completedBytes += Int64(copied)
+                } else if let srcPath {
+                    var fileStat = stat()
+                    if lstat(srcPath, &fileStat) == 0, (fileStat.st_mode & S_IFMT) == S_IFREG {
+                        tracker.completedBytes += Int64(fileStat.st_size)
+                    }
+                }
+                tracker.currentFileCopied = 0
+                tracker.onProgress?(tracker.completedBytes)
+                return COPYFILE_CONTINUE
+            }
+            return COPYFILE_CONTINUE
+        }
+        copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), unsafeBitCast(callback, to: UnsafeMutableRawPointer.self))
+
+        let rc = copyfile(source.path, destination.path, state, flags)
+        if rc != 0 {
+            let code = tracker.lastError ?? errno
+            try? FileManager.default.removeItem(at: destination)
+            throw posixError(code, path: code == ENOENT ? source.path : destination.path)
+        }
+        if isRegularFile && tracker.completedBytes == 0 && tracker.currentFileCopied == 0 {
+            onProgress?(Int64(st.st_size))
+        }
+    }
     @discardableResult
-    public static func duplicate(_ source: URL) throws -> URL {
+    public static func duplicate(_ source: URL, onProgress: ((Int64) -> Void)? = nil) throws -> URL {
         let (name, suffix) = nameParts(source)
         let parent = source.deletingLastPathComponent()
         var number = 1
         while true {
             let destination = parent.appendingPathComponent(name + (number == 1 ? " copy" : " copy \(number)") + suffix)
             do {
-                try FileManager.default.copyItem(at: source, to: destination)
+                try copyItem(at: source, to: destination, onProgress: onProgress)
                 return destination
             } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {
                 number += 1
@@ -129,7 +278,8 @@ public enum FileSystem {
     /// Returns where the item ended up.
     @discardableResult
     public static func transfer(_ source: URL, into directory: URL, move: Bool, conflict: NameConflict = .fail,
-                                trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }) throws -> URL {
+                                trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) },
+                                onProgress: ((Int64) -> Void)? = nil) throws -> URL {
         var destination = directory.appendingPathComponent(source.lastPathComponent)
         let originalPath = source.resolvingSymlinksInPath().path
         let targetPath = destination.resolvingSymlinksInPath().path
@@ -146,19 +296,19 @@ public enum FileSystem {
                 guard !originalPath.hasPrefix(targetPath + "/") else {
                     throw NSError(domain: "Pathfind", code: 2, userInfo: [NSLocalizedDescriptionKey: "“\(destination.lastPathComponent)” can’t be replaced because it contains the item being \(move ? "moved" : "copied")."])
                 }
-                try replace(destination, with: source, move: move, trash: trash)
+                try replace(destination, with: source, move: move, trash: trash, onProgress: onProgress)
                 return destination
             }
         }
         if move { try FileManager.default.moveItem(at: source, to: destination) }
-        else { try FileManager.default.copyItem(at: source, to: destination) }
+        else { try copyItem(at: source, to: destination, onProgress: onProgress) }
         return destination
     }
     /// Stages the new item beside the target first, so a failed copy never costs the existing item.
-    private static func replace(_ target: URL, with source: URL, move: Bool, trash: (URL) throws -> Void) throws {
+    private static func replace(_ target: URL, with source: URL, move: Bool, trash: (URL) throws -> Void, onProgress: ((Int64) -> Void)? = nil) throws {
         let fm = FileManager.default
         let staged = target.deletingLastPathComponent().appendingPathComponent(".\(target.lastPathComponent).explorer-\(UUID().uuidString)")
-        if move { try fm.moveItem(at: source, to: staged) } else { try fm.copyItem(at: source, to: staged) }
+        if move { try fm.moveItem(at: source, to: staged) } else { try copyItem(at: source, to: staged, onProgress: onProgress) }
         do {
             try trash(target)
             try fm.moveItem(at: staged, to: target)

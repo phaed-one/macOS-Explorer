@@ -211,7 +211,7 @@ do {
     browser.menuNeedsUpdate(contextMenu)
     let trashTitle = ConfirmationPreference.moveToTrash.isEnabled ? "Move to Trash…" : "Move to Trash"
     let layout = contextMenu.items.map { $0.isSeparatorItem ? "-" : $0.title }
-    try require(layout == ["Open", "Open With…", "-", trashTitle, "-", "Get Info", "Rename…", "Compress “sample.txt”", "Duplicate", "Make Alias", "Permissions…",
+    try require(layout == ["Open", "Open With…", "-", trashTitle, "-", "Get Info", "Rename", "Compress “sample.txt”", "Duplicate", "Make Alias", "Permissions…",
                            "-", "Copy", "Cut", "Copy Path", "-", "Reveal in Finder"], "Item menus must follow Finder's order and groups, got \(layout)")
     let iconless = Set(contextMenu.items.filter { !$0.isSeparatorItem && $0.image == nil }.map(\.title))
     try require(iconless == ["Open With…", "Reveal in Finder"], "Every command but Open With and the last group shows an icon, as in Finder: \(iconless)")
@@ -377,6 +377,8 @@ do {
     try checkFilePreviews()
     try checkFileDropNoOps()
     try checkLiveIconHighlight()
+    try checkInlineRename()
+    try checkCopyProgress()
     try checkConfirmationPreferences()
     try checkFolderDropsAddFavorites()
     try checkTreeHidingAndFavoriteDrops()

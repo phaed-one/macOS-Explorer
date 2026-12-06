@@ -7,6 +7,8 @@ final class FileNameLabel: NSTextField {
 }
 
 final class IconCollectionView: NSCollectionView {
+    let slowClickRename = SlowClickRenameTracker()
+    var onSlowClickRename: ((Int) -> Void)?
     var onRightDrag: ((NSEvent) -> Void)?
     var onDoubleClick: (() -> Void)?
     override var acceptsFirstResponder: Bool { true }
@@ -18,9 +20,20 @@ final class IconCollectionView: NSCollectionView {
         if frame.size != size { setFrameSize(size) }
     }
     override func mouseDown(with event: NSEvent) {
-        super.mouseDown(with: event)
-        window?.makeFirstResponder(self)
-        if event.clickCount == 2 { onDoubleClick?() }
+        let point = convert(event.locationInWindow, from: nil)
+        let hitIndex = indexPathForItem(at: point)?.item
+        slowClickRename.handleMouseDown(
+            event: event,
+            in: self,
+            hitIndex: hitIndex,
+            selectedIndex: { self.selectionIndexPaths.count == 1 ? self.selectionIndexPaths.first?.item : nil },
+            performSuper: {
+                super.mouseDown(with: event)
+                self.window?.makeFirstResponder(self)
+                if event.clickCount == 2 { self.onDoubleClick?() }
+            },
+            onRename: { [weak self] index in self?.onSlowClickRename?(index) }
+        )
     }
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = convert(event.locationInWindow, from: nil)
@@ -30,6 +43,7 @@ final class IconCollectionView: NSCollectionView {
         return super.menu(for: event)
     }
     override func rightMouseDown(with event: NSEvent) {
+        slowClickRename.cancel()
         window?.makeFirstResponder(self)
         _ = menu(for: event)
         FileTransfer.trackRightMouse(in: self, event: event) { [weak self] drag in self?.onRightDrag?(drag) }
@@ -141,6 +155,9 @@ final class IconBrowser: NSObject, NSCollectionViewDataSource, NSCollectionViewD
     func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> NSPasteboardWriting? {
         entries[indexPath.item].url as NSURL
     }
+    func collectionView(_ collectionView: NSCollectionView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forItemsAt indexPaths: Set<IndexPath>) {
+        collection.slowClickRename.markDragStarted()
+    }
     private func dropFolder(at indexPath: IndexPath, operation: NSCollectionView.DropOperation) -> URL {
         if operation == .on, entries.indices.contains(indexPath.item), entries[indexPath.item].isDirectory { return entries[indexPath.item].url }
         return currentFolder
@@ -251,7 +268,9 @@ private final class FileIconItem: NSCollectionViewItem {
 
 /// Windows-style List: names fill each column top to bottom, columns run left to right, and each
 /// column is only as wide as its own widest name. The spacing setting is the gap between columns.
-final class ListColumnLayout: NSCollectionViewLayout {
+/// Subclasses NSCollectionViewFlowLayout with `.horizontal` so AppKit keeps the horizontal
+/// scroller instead of resetting it to vertical-only on clip-view resizes.
+final class ListColumnLayout: NSCollectionViewFlowLayout {
     var itemWidth: (Int) -> CGFloat = { _ in 200 }
     var columnGap: CGFloat = 10 { didSet { if columnGap != oldValue { invalidateLayout() } } }
     let rowHeight: CGFloat = 34, rowGap: CGFloat = 4, inset: CGFloat = 16
@@ -259,12 +278,17 @@ final class ListColumnLayout: NSCollectionViewLayout {
     private var contentSize = NSSize.zero
     private var preparedHeight: CGFloat = -1
 
+    override init() {
+        super.init()
+        scrollDirection = .horizontal
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
     private var viewportHeight: CGFloat {
         collectionView?.enclosingScrollView?.contentSize.height ?? collectionView?.bounds.height ?? 0
     }
 
     override func prepare() {
-        super.prepare()
         guard let collectionView else { return }
         let count = collectionView.numberOfSections > 0 ? collectionView.numberOfItems(inSection: 0) : 0
         let height = viewportHeight

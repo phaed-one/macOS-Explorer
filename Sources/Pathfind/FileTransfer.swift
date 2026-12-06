@@ -57,6 +57,8 @@ final class FileDragSource: NSObject, NSDraggingSource {
 }
 
 final class FileTableView: NSTableView {
+    let slowClickRename = SlowClickRenameTracker()
+    var onSlowClickRename: ((Int) -> Void)?
     var onRightDrag: ((NSEvent) -> Void)?
     private func selectContextRow(_ event: NSEvent) {
         let row = self.row(at: convert(event.locationInWindow, from: nil))
@@ -64,11 +66,26 @@ final class FileTableView: NSTableView {
             if !selectedRowIndexes.contains(row) { selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
         } else { deselectAll(nil) }
     }
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let row = self.row(at: point)
+        let col = self.column(at: point)
+        let hitIndex: Int? = (row >= 0 && col >= 0 && tableColumns[col].identifier.rawValue == "name") ? row : nil
+        slowClickRename.handleMouseDown(
+            event: event,
+            in: self,
+            hitIndex: hitIndex,
+            selectedIndex: { self.selectedRowIndexes.count == 1 ? self.selectedRowIndexes.first : nil },
+            performSuper: { super.mouseDown(with: event) },
+            onRename: { [weak self] index in self?.onSlowClickRename?(index) }
+        )
+    }
     override func menu(for event: NSEvent) -> NSMenu? {
         selectContextRow(event)
         return super.menu(for: event)
     }
     override func rightMouseDown(with event: NSEvent) {
+        slowClickRename.cancel()
         window?.makeFirstResponder(self)
         selectContextRow(event)
         FileTransfer.trackRightMouse(in: self, event: event) { [weak self] drag in self?.onRightDrag?(drag) }

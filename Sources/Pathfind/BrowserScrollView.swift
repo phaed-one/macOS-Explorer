@@ -44,6 +44,7 @@ final class BrowserScrollView: NSScrollView {
         origin.x -= event.scrollingDeltaY * scale
         contentView.scroll(to: contentView.constrainBoundsRect(NSRect(origin: origin, size: contentView.bounds.size)).origin)
         reflectScrolledClipView(contentView)
+        if scrollerStyle == .overlay { flashScrollers() }
     }
 }
 

@@ -48,7 +48,9 @@ const terminals = [...source.matchAll(/case \.\w+: return "([^"]+)"/g)].map(matc
 if (terminals.length !== 14) throw new Error('Review the terminal catalog before publishing release notes');
 const body = `### What’s new
 
-- **Hidden items first.** Sorting by name puts dot folders and files at the top, in either direction.
+- **List view horizontal scrollbar.** Overflowing columns in List view show Explorer’s thin horizontal scrollbar.
+- **Inline rename.** Clicking an already-selected item (or pressing F2 / choosing Rename) edits the filename directly in place with the extension left unselected, just like Windows Explorer.
+- **Copy progress on the status bar.** Copying files shows scaled byte progress (such as \`Copying 3 KB / 300 KB\` or \`Copying 3 MB / 300 MB\`) instead of a generic status message.
 
 ### Updates
 
