@@ -1,5 +1,42 @@
 import Foundation
 
+public struct FolderScrollPosition: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+    /// View mode when recorded, so a folder whose mode changed doesn't inherit another layout's pixel offset.
+    /// Nil for positions migrated from older sessions that only stored a vertical offset.
+    public var mode: FolderViewMode?
+    public init(x: Double = 0, y: Double = 0, mode: FolderViewMode? = nil) {
+        self.x = x; self.y = y; self.mode = mode
+    }
+    public static let zero = FolderScrollPosition(x: 0, y: 0, mode: nil)
+}
+
+public struct FolderScrollMemory: Codable, Equatable, Sendable {
+    public struct Entry: Codable, Equatable, Sendable {
+        public let folder: String
+        public var position: FolderScrollPosition
+        public init(folder: String, position: FolderScrollPosition) {
+            self.folder = folder; self.position = position
+        }
+    }
+    public static let defaultLimit = 200
+    public private(set) var entries: [Entry]
+    public init(entries: [Entry] = []) { self.entries = entries }
+    public func position(for folder: URL) -> FolderScrollPosition? {
+        let key = folder.folderPreferenceKey
+        return entries.last { $0.folder == key }?.position
+    }
+    public mutating func set(_ position: FolderScrollPosition, for folder: URL, limit: Int = defaultLimit) {
+        let key = folder.folderPreferenceKey
+        entries.removeAll { $0.folder == key }
+        entries.append(Entry(folder: key, position: position))
+        if limit > 0, entries.count > limit {
+            entries.removeFirst(entries.count - limit)
+        }
+    }
+}
+
 public struct BrowserTab: Codable {
     public let id: UUID
     public var url: URL
@@ -7,6 +44,19 @@ public struct BrowserTab: Codable {
     /// What the tab showed when it was last left, so reopening looks the same. Older sessions lack these.
     public var selection: [URL]?
     public var scrollOffset: Double?
+    public var scrollPosition: FolderScrollPosition?
+    public var folderScrolls: FolderScrollMemory?
+    public var effectiveScrollPosition: FolderScrollPosition? {
+        scrollPosition ?? scrollOffset.map { FolderScrollPosition(x: 0, y: $0) }
+    }
+    public mutating func rememberScroll(_ position: FolderScrollPosition, for folder: URL) {
+        var memory = folderScrolls ?? FolderScrollMemory()
+        memory.set(position, for: folder)
+        folderScrolls = memory
+    }
+    public func rememberedScroll(for folder: URL) -> FolderScrollPosition? {
+        folderScrolls?.position(for: folder)
+    }
     public init(url: URL) {
         id = UUID(); self.url = url; history = NavigationHistory(); history.visit(url)
     }

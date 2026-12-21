@@ -119,6 +119,7 @@ final class IconBrowser: NSObject, NSCollectionViewDataSource, NSCollectionViewD
         self.entries = entries
         listWidths = nil
         collection.selectionIndexPaths = []
+        if isListView { listLayout.invalidateLayout() }
         collection.reloadData()
     }
     private func listWidth(at index: Int) -> CGFloat {

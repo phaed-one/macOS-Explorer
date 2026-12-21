@@ -77,6 +77,6 @@ public final class FolderViewStore {
     }
 }
 
-extension URL {
+public extension URL {
     var folderPreferenceKey: String { isFileURL ? standardizedFileURL.path : absoluteString }
 }

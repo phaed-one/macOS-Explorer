@@ -11,7 +11,7 @@ enum StartupPreferences {
         var tabs = restoresTabs ? saved : BrowserTabs(tab: saved.current)
         if let folder, FileManager.default.fileExists(atPath: folder.path) {
             tabs.current.url = folder; tabs.current.history.visit(folder)
-            tabs.current.selection = nil; tabs.current.scrollOffset = nil
+            tabs.current.selection = nil; tabs.current.scrollOffset = nil; tabs.current.scrollPosition = nil
         }
         return tabs
     }

@@ -38,35 +38,82 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
     /// The tabs as they look right now, including the active tab's selection and scroll position.
     var sessionTabs: BrowserTabs {
         var saved = tabs
-        saved.current.selection = selection.map(\.url)
-        saved.current.scrollOffset = Double(activeScroll.contentView.bounds.origin.y)
+        if let loadedFolder = viewFolder, loadedFolder.folderPreferenceKey == current.folderPreferenceKey, pendingRestore == nil {
+            saved.current.selection = selection.map(\.url)
+            let position = currentScrollPosition()
+            saved.current.scrollPosition = position
+            saved.current.scrollOffset = position.y
+            if !isSearching { saved.current.rememberScroll(position, for: loadedFolder) }
+        }
         return saved
     }
     /// Saved selection and scroll waiting for a folder (or its search results) to finish loading.
-    private var pendingRestore: (folder: URL, selection: Set<URL>, scroll: Double?)?
+    private var pendingRestore: (folderKey: String, selection: Set<URL>, scroll: FolderScrollPosition?)?
     private var activeScroll: NSScrollView { isSearching || folderView.mode == .details ? files : icons.scroll }
+    private func scrollPosition(of scroll: NSScrollView, mode: FolderViewMode?) -> FolderScrollPosition {
+        let clip = scroll.contentView
+        let origin = clip.constrainBoundsRect(clip.bounds).origin
+        let insets = clip.contentInsets
+        return FolderScrollPosition(
+            x: max(0, Double(origin.x + insets.left)),
+            y: max(0, Double(origin.y + insets.top)),
+            mode: mode
+        )
+    }
+    private func currentScrollPosition() -> FolderScrollPosition {
+        scrollPosition(of: activeScroll, mode: isSearching ? nil : folderView.mode)
+    }
+    private func applyScrollPosition(_ position: FolderScrollPosition, to scroll: NSScrollView) {
+        (window?.contentView ?? contentPane).layoutSubtreeIfNeeded()
+        scroll.layoutSubtreeIfNeeded()
+        scroll.tile()
+        scroll.documentView?.layoutSubtreeIfNeeded()
+        let clip = scroll.contentView
+        let insets = clip.contentInsets
+        let target = NSPoint(x: position.x - insets.left, y: position.y - insets.top)
+        let constrained = clip.constrainBoundsRect(NSRect(origin: target, size: clip.bounds.size)).origin
+        clip.scroll(to: constrained)
+        scroll.reflectScrolledClipView(clip)
+    }
+    private func rememberCurrentFolderScroll() {
+        guard let loadedFolder = viewFolder, pendingRestore == nil, !isSearching else { return }
+        tabs.current.rememberScroll(currentScrollPosition(), for: loadedFolder)
+    }
+    private func restoreFolderScroll(for url: URL) {
+        if let saved = tabs.current.rememberedScroll(for: url),
+           saved.mode == nil || saved.mode == folderView.mode {
+            applyScrollPosition(saved, to: activeScroll)
+        } else {
+            applyScrollPosition(.zero, to: activeScroll)
+        }
+    }
     private func rememberActiveTabState() {
-        guard pendingRestore == nil else { return }
+        guard let loadedFolder = viewFolder, loadedFolder.folderPreferenceKey == current.folderPreferenceKey, pendingRestore == nil else { return }
         tabs.current.selection = selection.map(\.url)
-        tabs.current.scrollOffset = Double(activeScroll.contentView.bounds.origin.y)
+        let position = currentScrollPosition()
+        tabs.current.scrollPosition = position
+        tabs.current.scrollOffset = position.y
+        if !isSearching { tabs.current.rememberScroll(position, for: loadedFolder) }
     }
     private func restoreTabState() {
-        pendingRestore = (current.standardizedFileURL, Set((tabs.current.selection ?? []).map(\.standardizedFileURL)), tabs.current.scrollOffset)
+        pendingRestore = (current.folderPreferenceKey, Set((tabs.current.selection ?? []).map(\.standardizedFileURL)), tabs.current.effectiveScrollPosition)
     }
     private func applyPendingRestore() {
         guard let restore = pendingRestore else { return }
         pendingRestore = nil
-        guard restore.folder == current.standardizedFileURL else { return }
+        guard restore.folderKey == current.folderPreferenceKey else { return }
         let indexes = visible.indices.filter { restore.selection.contains(visible[$0].url.standardizedFileURL) }
         table.selectRowIndexes(IndexSet(indexes), byExtendingSelection: false)
         if !isSearching { icons.collection.selectionIndexPaths = Set(indexes.map { IndexPath(item: $0, section: 0) }) }
-        let scroll = activeScroll
-        scroll.layoutSubtreeIfNeeded()
-        if let offset = restore.scroll, let document = scroll.documentView {
-            let maxY = max(0, document.frame.height - scroll.contentView.bounds.height)
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: min(maxY, max(0, offset))))
-            scroll.reflectScrolledClipView(scroll.contentView)
+        let target: FolderScrollPosition
+        if isSearching {
+            target = restore.scroll ?? .zero
+        } else if let scroll = restore.scroll, scroll.mode == nil || scroll.mode == folderView.mode {
+            target = scroll
+        } else {
+            target = .zero
         }
+        applyScrollPosition(target, to: activeScroll)
         updateStatus()
     }
     var canTransferTabs: Bool { !busy }
@@ -497,6 +544,8 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         pathCompletion?.dismiss()
         indexedSearch.cancel()
         let url = destination.isFileURL && trashStore.isRoot(destination) ? TrashStore.location : destination
+        rememberCurrentFolderScroll()
+        if pendingRestore?.folderKey != url.folderPreferenceKey { pendingRestore = nil }
         if !hiddenFiles.showsHidden(in: url), urls.contains(where: {
             $0.lastPathComponent.hasPrefix(".") || (try? $0.resourceValues(forKeys: [.isHiddenKey]).isHidden) == true
         }) {
@@ -520,7 +569,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
                     self.folderWatcher.watch(url == TrashStore.location ? self.trashStore.directories : [url])
                     if let historyOnSuccess { self.history = historyOnSuccess }
                     else if record { self.history.visit(url) }
-                    self.onSessionChanged?(); self.tabStrip.update(self.tabs)
+                    self.tabStrip.update(self.tabs)
                     self.path.stringValue = BrowserLocation.path(url)
                     self.window?.title = "\(BrowserLocation.title(url)) — Explorer"
                     self.window?.representedURL = url
@@ -529,7 +578,15 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
                     self.creationButtons.forEach { $0.isEnabled = !self.isTrashBrowsing }
                     self.table.deselectAll(nil)
                     self.applyFilter()
-                    if !self.isSearching { self.applyPendingRestore() }
+                    if !self.isSearching {
+                        if self.pendingRestore != nil {
+                            self.applyPendingRestore()
+                        } else {
+                            self.restoreFolderScroll(for: url)
+                        }
+                    } else if self.pendingRestore == nil {
+                        self.applyScrollPosition(.zero, to: self.files)
+                    }
                     if !urls.isEmpty {
                         let selected = Set(urls.map(\.standardizedFileURL))
                         let indexes = self.visible.indices.filter { selected.contains(self.visible[$0].url.standardizedFileURL) }
@@ -541,6 +598,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
                         }
                         self.updateStatus()
                     }
+                    self.onSessionChanged?()
                 case .failure(let error):
                     self.pendingRestore = nil
                     self.path.stringValue = BrowserLocation.path(self.current)
@@ -574,7 +632,9 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
                 self.entries = entries
                 SameNameDefaults.shared.adopt(entries.map(\.url))
                 if self.isSearching { self.sidebar.reload(); return }
+                let savedScroll = self.pendingRestore == nil && !self.isSearching ? self.currentScrollPosition() : nil
                 self.applyFilter()
+                if let savedScroll { self.applyScrollPosition(savedScroll, to: self.activeScroll) }
                 let indexes = self.visible.indices.filter { selected.contains(self.visible[$0].url) }
                 self.table.selectRowIndexes(IndexSet(indexes), byExtendingSelection: false)
                 self.icons.collection.selectionIndexPaths = Set(indexes.map { IndexPath(item: $0, section: 0) })
@@ -633,7 +693,17 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         updateFavoriteButton()
     }
     func controlTextDidChange(_ obj: Notification) {
+        let wasSearching = !folderView.filter.isEmpty
+        if !wasSearching && isSearching, let loadedFolder = viewFolder, pendingRestore == nil {
+            let source = folderView.mode == .details ? files : icons.scroll
+            tabs.current.rememberScroll(scrollPosition(of: source, mode: folderView.mode), for: loadedFolder)
+        }
         folderView.filter = search.stringValue; saveView(); applyView(folderView); applyFilter()
+        if wasSearching && !isSearching {
+            restoreFolderScroll(for: current)
+        } else if !wasSearching && isSearching {
+            applyScrollPosition(.zero, to: files)
+        }
     }
     func numberOfRows(in tableView: NSTableView) -> Int { visible.count }
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
@@ -783,7 +853,9 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
     }
     @objc private func changeViewSegment(_ sender: NSSegmentedControl) {
         let mode: FolderViewMode = sender.selectedSegment == 0 ? .icons : sender.selectedSegment == 1 ? .list : .details
+        let changed = mode != folderView.mode
         folderView.mode = mode; saveView(); applyView(folderView)
+        if changed { applyScrollPosition(.zero, to: activeScroll) }
         window?.makeFirstResponder(mode == .details ? table : icons.collection)
     }
     @objc private func iconSizeChanged() {
@@ -1563,7 +1635,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         inlineRename.cancel(restoreFocus: false)
         cancelPendingSlowClick()
         request += 1
-        entries = []; visible = []; table.reloadData(); icons.reload([])
+        entries = []; visible = []; viewFolder = nil; table.reloadData(); icons.reload([])
         onSessionChanged?(); tabStrip.update(tabs)
         restoreTabState()
         navigate(current, record: false)
@@ -1583,8 +1655,9 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         guard let window, !busy else { return }
         trashActions.clear(on: window) { [weak self] operation in self?.performFileOperation(operation) }
     }
-    func tab(_ id: UUID) -> BrowserTab? { tabs.items.first { $0.id == id } }
+    func tab(_ id: UUID) -> BrowserTab? { (id == tabs.activeID ? sessionTabs : tabs).items.first { $0.id == id } }
     func receiveTab(_ tab: BrowserTab, before id: UUID?) {
+        rememberActiveTabState()
         tabs.insert(tab, before: id); activateTab()
     }
     func reorderTab(_ id: UUID, before otherID: UUID?) {

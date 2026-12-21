@@ -393,6 +393,7 @@ do {
     try checkThemeMode()
     try checkDialogAppearance()
     try checkWindowReopenRestoresState()
+    try checkFolderScrollMemory()
     try checkStartupPreferences()
     try checkBrowserEdgeResizing()
     let volume = URL(fileURLWithPath: "/Volumes/Pathfind-QA")

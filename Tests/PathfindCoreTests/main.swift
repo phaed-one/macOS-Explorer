@@ -336,6 +336,54 @@ func checkCopyProgress() throws {
     }
 }
 
+func checkFolderScrollMemory() throws {
+    var memory = FolderScrollMemory()
+    let tmp = URL(fileURLWithPath: "/tmp")
+    let privateTmp = URL(fileURLWithPath: "/private/tmp")
+    let slashTmp = URL(fileURLWithPath: "/tmp/")
+    memory.set(FolderScrollPosition(x: 120, y: 340, mode: .details), for: tmp)
+    try expect(memory.position(for: tmp) == FolderScrollPosition(x: 120, y: 340, mode: .details), "Stored scroll position matches")
+    try expect(memory.position(for: privateTmp) == FolderScrollPosition(x: 120, y: 340, mode: .details), "/private/tmp normalizes to /tmp")
+    try expect(memory.position(for: slashTmp) == FolderScrollPosition(x: 120, y: 340, mode: .details), "Trailing slash normalizes to /tmp")
+    memory.set(FolderScrollPosition(x: 10, y: 20, mode: .details), for: TrashStore.location)
+    try expect(memory.position(for: TrashStore.location) == FolderScrollPosition(x: 10, y: 20, mode: .details), "Trash location scroll position is stored")
+
+    // LRU promotion and eviction beyond limit.
+    var bounded = FolderScrollMemory()
+    let a = URL(fileURLWithPath: "/a"), b = URL(fileURLWithPath: "/b"), c = URL(fileURLWithPath: "/c"), d = URL(fileURLWithPath: "/d")
+    bounded.set(FolderScrollPosition(x: 0, y: 1, mode: .icons), for: a, limit: 3)
+    bounded.set(FolderScrollPosition(x: 0, y: 2, mode: .icons), for: b, limit: 3)
+    bounded.set(FolderScrollPosition(x: 0, y: 3, mode: .icons), for: c, limit: 3)
+    // Touch a so b becomes least recently used.
+    bounded.set(FolderScrollPosition(x: 0, y: 10, mode: .icons), for: a, limit: 3)
+    bounded.set(FolderScrollPosition(x: 0, y: 4, mode: .icons), for: d, limit: 3)
+    try expect(bounded.position(for: b) == nil, "Least recently used folder evicted past limit")
+    try expect(bounded.position(for: a) == FolderScrollPosition(x: 0, y: 10, mode: .icons), "Updated folder promoted to MRU")
+    try expect(bounded.position(for: c) == FolderScrollPosition(x: 0, y: 3, mode: .icons), "Recent folder retained")
+    try expect(bounded.position(for: d) == FolderScrollPosition(x: 0, y: 4, mode: .icons), "Newest folder retained")
+
+    // BrowserTabs persistence and legacy JSON compatibility.
+    let suite = "PathfindScrollChecks.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    var tabs = BrowserTabs(url: a)
+    let pos = FolderScrollPosition(x: 420, y: 0, mode: .list)
+    tabs.current.scrollPosition = pos
+    tabs.current.rememberScroll(pos, for: a)
+    tabs.current.rememberScroll(FolderScrollPosition(x: 50, y: 250, mode: .details), for: b)
+    tabs.save(to: defaults)
+    let restored = BrowserTabs.restore(from: defaults, fallback: a)
+    try expect(restored.current.scrollPosition == pos, "Active tab scrollPosition persists")
+    try expect(restored.current.rememberedScroll(for: a) == pos, "Remembered List scroll persists")
+    try expect(restored.current.rememberedScroll(for: b) == FolderScrollPosition(x: 50, y: 250, mode: .details), "Remembered Details scroll persists")
+
+    let legacyJSON = """
+    {"id":"00000000-0000-0000-0000-000000000001","url":"file:///tmp","history":{"locations":["file:///tmp"],"index":0},"scrollOffset":240}
+    """
+    let legacyTab = try JSONDecoder().decode(BrowserTab.self, from: Data(legacyJSON.utf8))
+    try expect(legacyTab.effectiveScrollPosition == FolderScrollPosition(x: 0, y: 240, mode: nil), "Legacy scrollOffset decodes as vertical position with nil mode")
+}
+
 let checks: [(String, () throws -> Void)] = [
     ("Listing, hidden files, natural sorting, folders first", checkListing),
     ("Directory symlinks", checkSymlinks), ("Path resolution", checkPaths),
@@ -352,6 +400,7 @@ let checks: [(String, () throws -> Void)] = [
     ("Optional folder grouping", checkOptionalFolderGrouping),
     ("Dot names sort first", checkDotNamesSortFirst),
     ("Tab sessions and independent history", checkTabSessions),
+    ("Folder scroll memory and legacy decoding", checkFolderScrollMemory),
     ("Independent tree branch expansion", checkTreeBranchMemory),
     ("Copy progress formatting, byte totals, and copyItem progress", checkCopyProgress)
 ]

@@ -42,7 +42,7 @@ func checkBrowserEdgeResizing() throws {
     browser.showWindow(nil); defer { browser.window?.close() }
     let window = browser.window!
     let screen = (window.screen ?? NSScreen.screens[0]).visibleFrame
-    let start = NSRect(x: screen.midX - 500, y: screen.midY - 300, width: 1000, height: 600)
+    let start = NSRect(x: floor(screen.midX - 500), y: floor(screen.midY - 300), width: 1000, height: 600)
     window.setFrame(start, display: true)
     let root = window.contentView!
     root.layoutSubtreeIfNeeded()
